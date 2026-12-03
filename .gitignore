@@ -1,3 +1,13 @@
+# ビルド生成物
 /target/
+
+# 実行時にできるログ・DB・ローカル設定
 *.log
-story.db
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+sdGalleryImporter.toml
+
+# ローカルでビルドした exe
+*.exe
