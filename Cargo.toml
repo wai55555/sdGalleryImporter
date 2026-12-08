@@ -23,6 +23,7 @@ toml = "0.8"
 time = { version = "0.3", features = ["formatting", "local-offset"] }
 sha2 = "0.10"
 serde_json = "1.0"
+prompt_extract = { path = "../sdPromptExtractLibrary/rust" }
 
 [dev-dependencies]
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
