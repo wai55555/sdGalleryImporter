@@ -116,9 +116,10 @@ fn extracts_a1111_swarmui_and_invokeai_and_merges_across_formats() {
     );
     let connection = open(&env.exe_dir.join("story.db"));
 
-    for name in [
-        "001.png", "002.jpg", "003.jpg", "004.png", "005.png", "014.webp",
-    ] {
+    // 004.png（Trailing）は fast_meta が "Negative prompt:" 中の "prompt" も拾うため、
+    // prompt_extract の ComfyUI parameters フォールバック経由で source=comfyui になる。
+    assert_eq!(page(&connection, "004.png").source, "comfyui");
+    for name in ["001.png", "002.jpg", "003.jpg", "005.png", "014.webp"] {
         let page = page(&connection, name);
         assert_eq!(page.source, "a1111", "{name}");
         assert_eq!(
@@ -127,6 +128,10 @@ fn extracts_a1111_swarmui_and_invokeai_and_merges_across_formats() {
             "{name}"
         );
     }
+    assert_eq!(
+        page(&connection, "004.png").prompt_hash.as_deref(),
+        Some(hash::pair_hash("a1111 pos, second tag", "a1111 neg, second neg").as_str())
+    );
     for name in ["006.png", "007.jpg", "008.jpg"] {
         let page = page(&connection, name);
         assert_eq!(page.source, "swarmui", "{name}");
@@ -142,12 +147,11 @@ fn extracts_a1111_swarmui_and_invokeai_and_merges_across_formats() {
         modern.prompt_hash.as_deref(),
         Some(hash::pair_hash("invoke pos", "invoke neg").as_str())
     );
+    // 旧 sd-metadata は prompt_extract の対象外（U-L8）になり未抽出
     let legacy = page(&connection, "010.png");
-    assert_eq!(legacy.source, "invokeai");
-    assert_eq!(
-        legacy.prompt_hash.as_deref(),
-        Some(hash::pair_hash("(an astronaut riding a horse:1.0)", "").as_str())
-    );
+    assert_eq!(legacy.source, "unknown");
+    assert!(legacy.prompt_hash.is_none());
+    assert!(legacy.segment_id.is_none());
     let unknown = page(&connection, "011.png");
     assert_eq!(unknown.source, "unknown");
     assert_eq!(
@@ -158,8 +162,9 @@ fn extracts_a1111_swarmui_and_invokeai_and_merges_across_formats() {
     assert_eq!(xmp.source, "unknown");
     assert!(xmp.prompt_hash.is_none());
     assert!(xmp.segment_id.is_none());
+    // prompt_extract は pos が取れない parameters を detected に載せないため unknown
     let no_pos = page(&connection, "013.png");
-    assert_eq!(no_pos.source, "a1111");
+    assert_eq!(no_pos.source, "unknown");
     assert!(no_pos.prompt_hash.is_none());
 
     // 寸法は形式ごとのヘッダから取る
@@ -219,17 +224,13 @@ fn extracts_a1111_swarmui_and_invokeai_and_merges_across_formats() {
     );
     assert_ne!(swarm_line, a1111_line);
     assert_eq!(segment(&connection, 2).2, "invoke pos");
-    assert_eq!(
-        segment(&connection, 3).2,
-        "(an astronaut riding a horse:1.0)"
-    );
-    assert_eq!(segment(&connection, 4).2, "unknown pos");
+    assert_eq!(segment(&connection, 3).2, "unknown pos");
     // 014 はギャップ後の同一ペア → 別 segment・同一行
-    let (last_run, last_line, last_pos, _) = segment(&connection, 5);
+    let (last_run, last_line, last_pos, _) = segment(&connection, 4);
     assert_eq!(last_run, 1);
     assert_eq!(last_pos, "a1111 pos, second tag");
     assert_eq!(last_line, a1111_line, "run をまたいでも行は再利用");
-    assert_eq!(count(&connection, "lines"), 5);
+    assert_eq!(count(&connection, "lines"), 4);
 }
 
 fn count(connection: &Connection, table: &str) -> i64 {
@@ -254,20 +255,21 @@ fn priority_and_detection_without_pos() {
         .text("parameters", A1111_SIMPLE));
     write(&gallery, "001.png", &novelai_and_a1111);
 
+    let swarm_wrapper = serde_json::json!({
+        "sui_image_params": {"prompt": "direct swarm", "negativeprompt": "direct neg"}
+    })
+    .to_string();
     let a1111_and_swarm = png(&PngSpec::default()
         .size(64, 48)
         .text("parameters", A1111_SIMPLE)
-        .text(
-            "sui_image_params",
-            r#"{"prompt":"direct swarm","negativeprompt":"direct neg"}"#,
-        ));
+        .text("parameters", swarm_wrapper));
     write(&gallery, "002.png", &a1111_and_swarm);
 
-    let direct_swarm = png(&PngSpec::default().size(64, 48).text(
-        "sui_image_params",
-        r#"{"prompt":"direct swarm","negativeprompt":"direct neg"}"#,
-    ));
-    write(&gallery, "003.png", &direct_swarm);
+    write(
+        &gallery,
+        "003.png",
+        &swarmui_png_with("direct swarm", "direct neg"),
+    );
 
     write(
         &gallery,
@@ -313,6 +315,6 @@ fn priority_and_detection_without_pos() {
     );
 
     let no_pos = page(&connection, "005.png");
-    assert_eq!(no_pos.source, "a1111", "pos が取れなくても生成元は記録");
+    assert_eq!(no_pos.source, "unknown");
     assert!(no_pos.prompt_hash.is_none());
 }

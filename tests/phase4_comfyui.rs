@@ -56,11 +56,13 @@ fn comfyui_traversal_and_fallbacks() {
     let gallery = env.work("work/g1");
     write(&gallery, "001.png", &comfyui_png(COMFYUI_PROMPT));
     write(&gallery, "002.jpg", &comfyui_jpeg(COMFYUI_PROMPT));
-    write(
-        &gallery,
-        "003.png",
-        &comfyui_png(COMFYUI_PROMPT_MULTI_SAMPLER),
-    );
+    // 解決できないグラフ（positive が未知ノード）
+    let unresolvable = r#"{
+      "1": {"class_type":"KSampler","inputs":{"positive":["2",0],"negative":["3",0]}},
+      "2": {"class_type":"Mystery Loader","inputs":{}},
+      "3": {"class_type":"Mystery Loader","inputs":{}}
+    }"#;
+    write(&gallery, "003.png", &comfyui_png(unresolvable));
     write(&gallery, "004.png", &comfyui_png(COMFYUI_PROMPT));
 
     // ComfyUI が辿れる場合は A1111 より優先
@@ -70,20 +72,18 @@ fn comfyui_traversal_and_fallbacks() {
         .text("parameters", A1111_SIMPLE));
     write(&gallery, "005.png", &comfy_and_a1111);
 
-    // ComfyUI が辿れない場合は A1111 が拾う
+    // ComfyUI が辿れない場合は parameters フォールバック（source は comfyui のまま）
     let comfy_broken_and_a1111 = png(&PngSpec::default()
         .size(832, 1216)
-        .text("prompt", COMFYUI_PROMPT_MULTI_SAMPLER)
+        .text("prompt", unresolvable)
         .text("parameters", A1111_SIMPLE));
     write(&gallery, "006.png", &comfy_broken_and_a1111);
 
-    // 対象外の SamplerCustom だけ → 生成元は comfyui、pos は未抽出
-    let custom_sampler = r#"{
-      "3": {"class_type":"SamplerCustom","inputs":{"positive":["7",0],"negative":["6",0]}},
-      "6": {"class_type":"CLIPTextEncode","inputs":{"text":"neg"}},
-      "7": {"class_type":"CLIPTextEncode","inputs":{"text":"pos"}}
+    // アンカーが無いグラフ → 生成元は comfyui、pos は未抽出
+    let no_anchor = r#"{
+      "1": {"class_type":"CLIPTextEncode","inputs":{"text":"lonely"}}
     }"#;
-    write(&gallery, "007.png", &comfyui_png(custom_sampler));
+    write(&gallery, "007.png", &comfyui_png(no_anchor));
 
     let result = env.run_strs(&[&path_string(&gallery)]);
     assert_eq!(
@@ -117,7 +117,7 @@ fn comfyui_traversal_and_fallbacks() {
 
     let (source, broken_hash, broken_segment, _, _) = page(&connection, "003.png");
     assert_eq!(source, "comfyui");
-    assert!(broken_hash.is_none(), "サンプラーが複数なら未抽出");
+    assert!(broken_hash.is_none(), "解決できないグラフは未抽出");
     assert!(broken_segment.is_none());
 
     let (source, later_hash, later_segment, _, _) = page(&connection, "004.png");
@@ -129,12 +129,16 @@ fn comfyui_traversal_and_fallbacks() {
     assert_eq!(source, "comfyui", "辿れる ComfyUI は A1111 より優先");
     assert_eq!(priority_hash, hash_value);
 
-    let (source, a1111_hash, _, _, _) = page(&connection, "006.png");
-    assert_eq!(source, "a1111", "ComfyUI が辿れなければ A1111 が拾う");
+    let (source, fallback_hash, fallback_segment, _, _) = page(&connection, "006.png");
     assert_eq!(
-        a1111_hash.as_deref(),
+        source, "comfyui",
+        "ComfyUI が辿れない場合は parameters フォールバック"
+    );
+    assert_eq!(
+        fallback_hash.as_deref(),
         Some(hash::pair_hash("a1111 pos", "a1111 neg").as_str())
     );
+    assert!(fallback_segment.is_some());
 
     let (source, custom_hash, custom_segment, _, _) = page(&connection, "007.png");
     assert_eq!(source, "comfyui");
