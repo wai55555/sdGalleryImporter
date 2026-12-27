@@ -458,3 +458,297 @@ fn existing_db_without_origin_seed_is_migrated_without_breaking_data() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[derive(Debug, PartialEq)]
+struct PlacementDetail {
+    file_name: String,
+    source: String,
+    prompt_full: String,
+    negative_full: String,
+    value: Value,
+    type_name: String,
+}
+
+fn placement_details(db_path: &Path) -> Vec<PlacementDetail> {
+    let connection = Connection::open(db_path).expect("DB を開ける");
+    let mut statement = connection
+        .prepare(
+            "SELECT p.file_name, p.source, s.prompt_full, s.negative_full,
+                    pl.origin_seed, typeof(pl.origin_seed)
+             FROM placements pl
+             JOIN segments s ON s.id = pl.segment_id
+             JOIN pages p ON p.segment_id = s.id
+             ORDER BY p.seq",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(PlacementDetail {
+                file_name: row.get(0)?,
+                source: row.get(1)?,
+                prompt_full: row.get(2)?,
+                negative_full: row.get(3)?,
+                value: row.get(4)?,
+                type_name: row.get(5)?,
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn workflow_json(pos: &str, neg: &str, seed: i64) -> String {
+    json!({
+        "nodes": [
+            {"id": 1, "type": "CLIPTextEncode", "widgets_values": [pos], "inputs": []},
+            {"id": 2, "type": "CLIPTextEncode", "widgets_values": [neg], "inputs": []},
+            {"id": 3, "type": "KSampler",
+             "widgets_values": [seed, 20, 7.0, "euler", "normal", 1.0],
+             "inputs": [
+                 {"name": "positive", "link": 1},
+                 {"name": "negative", "link": 2}
+             ]}
+        ],
+        "links": [
+            [1, 1, 0, 3, 1, "CONDITIONING"],
+            [2, 2, 0, 3, 2, "CONDITIONING"]
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn comfyui_multiple_anchor_seed_is_null_when_ambiguous() {
+    let env = TestEnv::new("origin-seed-anchors");
+    let gallery = env.work("work/g1");
+    // 実物 asset: KSampler 2 個が同じ pos/neg、seed だけ異なる
+    write(
+        &gallery,
+        "001.png",
+        &comfyui_png(COMFYUI_PROMPT_MULTI_SAMPLER),
+    );
+    let same_seed = json!({
+        "1": {"class_type": "KSampler", "inputs": {
+            "seed": 4242, "positive": ["3", 0], "negative": ["4", 0]}},
+        "2": {"class_type": "KSampler", "inputs": {
+            "seed": 4242, "positive": ["3", 0], "negative": ["4", 0]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "same seed pos"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "same seed neg"}}
+    });
+    write(&gallery, "002.png", &comfyui_png(&same_seed.to_string()));
+    let linked_seed = json!({
+        "1": {"class_type": "KSampler", "inputs": {
+            "seed": ["5", 0], "positive": ["3", 0], "negative": ["4", 0]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "linked pos"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "linked neg"}},
+        "5": {"class_type": "Primitive", "inputs": {"value": 555}}
+    });
+    write(&gallery, "003.png", &comfyui_png(&linked_seed.to_string()));
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let db = env.exe_dir.join("story.db");
+    let connection = Connection::open(&db).unwrap();
+    for name in ["001.png", "002.png", "003.png"] {
+        let hash: Option<String> = connection
+            .query_row(
+                "SELECT prompt_hash FROM pages WHERE file_name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(hash.is_some(), "{name} は抽出済み");
+    }
+    let details = placement_details(&db);
+    assert_eq!(details.len(), 3);
+    assert_eq!(
+        (details[0].value.clone(), details[0].type_name.as_str()),
+        (Value::Null, "null"),
+        "実物の複数 anchor（seed 不一致）は NULL"
+    );
+    assert_eq!(
+        (details[1].value.clone(), details[1].type_name.as_str()),
+        (Value::Integer(4242), "integer"),
+        "複数 anchor でも seed が一致すれば値を保持"
+    );
+    assert_eq!(
+        (details[2].value.clone(), details[2].type_name.as_str()),
+        (Value::Null, "null"),
+        "リンク入力の seed は辿らない"
+    );
+}
+
+#[test]
+fn seed_matches_adopted_pos_neg_for_duplicate_records() {
+    let env = TestEnv::new("origin-seed-duplicates");
+    let gallery = env.work("work/g1");
+
+    // NovelAI: Comment 2 件（最初の組を採用）
+    let nai_a = json!({"prompt": "nai A", "uc": "nai neg A", "seed": 111}).to_string();
+    let nai_b = json!({"prompt": "nai B", "uc": "nai neg B", "seed": 222}).to_string();
+    write(
+        &gallery,
+        "001.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("Comment", nai_a)
+            .text("Comment", nai_b)),
+    );
+
+    // A1111: PNG parameters と eXIf ImageDescription の二重持ち
+    let a11_a = "a11 A\nNegative prompt: a11 neg A\nSteps: 20, Seed: 1111";
+    let a11_b = "a11 B\nNegative prompt: a11 neg B\nSteps: 20, Seed: 2222";
+    write(
+        &gallery,
+        "002.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("parameters", a11_a)
+            .exif(tiff(&[(0x010e, 2, a11_b.as_bytes().to_vec())]))),
+    );
+
+    // SwarmUI: parameters と eXIf UserComment の二重持ち
+    let swarm_a = json!({"sui_image_params": {
+        "prompt": "sw A", "negativeprompt": "sw neg A", "seed": 111
+    }})
+    .to_string();
+    let swarm_b = json!({"sui_image_params": {
+        "prompt": "sw B", "negativeprompt": "sw neg B", "seed": 222
+    }})
+    .to_string();
+    write(
+        &gallery,
+        "003.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("parameters", swarm_a)
+            .exif(tiff(&[(0x9286, 7, exif_user_comment(&swarm_b))]))),
+    );
+
+    // InvokeAI: invokeai_metadata 2 件
+    let inv_a = json!({"positive_prompt": "inv A", "negative_prompt": "inv neg A", "seed": 111})
+        .to_string();
+    let inv_b = json!({"positive_prompt": "inv B", "negative_prompt": "inv neg B", "seed": 222})
+        .to_string();
+    write(
+        &gallery,
+        "004.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("invokeai_metadata", inv_a)
+            .text("invokeai_metadata", inv_b)),
+    );
+
+    // ComfyUI: prompt と workflow の両持ち（prompt を優先）
+    let comfy_a = json!({
+        "3": {"class_type": "KSampler", "inputs": {
+            "seed": 111, "positive": ["7", 0], "negative": ["6", 0]}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "comfy neg A"}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "comfy A"}}
+    });
+    write(
+        &gallery,
+        "005.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("prompt", comfy_a.to_string())
+            .text("workflow", workflow_json("comfy B", "comfy neg B", 222))),
+    );
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let details = placement_details(&env.exe_dir.join("story.db"));
+    assert_eq!(details.len(), 5);
+    let expected = [
+        ("001.png", "novelai", "nai A", "nai neg A", 111i64),
+        ("002.png", "a1111", "a11 A", "a11 neg A", 1111),
+        ("003.png", "swarmui", "sw A", "sw neg A", 111),
+        ("004.png", "invokeai", "inv A", "inv neg A", 111),
+        ("005.png", "comfyui", "comfy A", "comfy neg A", 111),
+    ];
+    for (detail, expected) in details.iter().zip(expected.iter()) {
+        assert_eq!(
+            (
+                detail.file_name.as_str(),
+                detail.source.as_str(),
+                detail.prompt_full.as_str(),
+                detail.negative_full.as_str()
+            ),
+            (expected.0, expected.1, expected.2, expected.3)
+        );
+        assert_eq!(
+            (detail.value.clone(), detail.type_name.as_str()),
+            (Value::Integer(expected.4), "integer"),
+            "{}",
+            expected.0
+        );
+    }
+}
+
+#[test]
+fn seed_paths_for_jpeg_webp_trailing_and_workflow() {
+    let env = TestEnv::new("origin-seed-paths");
+    let gallery = env.work("work/g1");
+    let a1111 = |pos: &str, neg: &str, seed: i64| {
+        format!("{pos}\nNegative prompt: {neg}\nSteps: 20, Sampler: Euler, Seed: {seed}")
+    };
+    write(&gallery, "001.jpg", &a1111_jpeg(&a1111("p1", "n1", 1111)));
+    write(
+        &gallery,
+        "002.jpg",
+        &a1111_jpeg_comment(&a1111("p2", "n2", 2222)),
+    );
+    write(
+        &gallery,
+        "003.webp",
+        &webp_with_exif_user_comment(&a1111("p3", "n3", 3333)),
+    );
+    let swarm = |pos: &str, neg: &str, seed: i64| {
+        json!({"sui_image_params": {
+            "prompt": pos, "negativeprompt": neg, "seed": seed
+        }})
+        .to_string()
+    };
+    write(
+        &gallery,
+        "004.jpg",
+        &swarmui_jpeg_user_comment(&swarm("p4", "n4", 4444)),
+    );
+    write(
+        &gallery,
+        "005.jpg",
+        &swarmui_jpeg_model(&swarm("p5", "n5", 5555)),
+    );
+    write(
+        &gallery,
+        "006.png",
+        &png_trailing_parameters(&a1111("p6", "n6", 6666)),
+    );
+    write(
+        &gallery,
+        "007.png",
+        &png(&PngSpec::default()
+            .size(64, 48)
+            .text("workflow", workflow_json("p7", "n7", 7777))),
+    );
+    // A1111 の seed 行の後に空白のみの行があっても seed を読む
+    write(
+        &gallery,
+        "008.png",
+        &a1111_png("p8\nNegative prompt: n8\nSteps: 20, Sampler: Euler, Seed: 8888\n   "),
+    );
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let seeds = placement_seeds(&env.exe_dir.join("story.db"));
+    let expected_seeds = [1111i64, 2222, 3333, 4444, 5555, 6666, 7777, 8888];
+    assert_eq!(seeds.len(), expected_seeds.len());
+    for (seed, expected) in seeds.iter().zip(expected_seeds.iter()) {
+        assert_eq!(
+            (seed.value.clone(), seed.type_name.as_str()),
+            (Value::Integer(*expected), "integer"),
+            "{}",
+            seed.file_name
+        );
+    }
+}

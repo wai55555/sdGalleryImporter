@@ -7,9 +7,9 @@ use fast_meta::{
     extract_to_writer, scan_file, Format, RecordSink, RecordView, ScanOptions, Source,
 };
 use prompt_extract::flat::{self, Candidates};
-use prompt_extract::graph::{normalize, Input};
+use prompt_extract::graph::{normalize, Graph, Input};
 use prompt_extract::records::{is_exif_source, is_png_parameters_source};
-use prompt_extract::resolver::Resolver;
+use prompt_extract::resolver::{AnchorResolution, Resolver};
 
 #[derive(Debug, Clone)]
 pub struct RecordData {
@@ -216,15 +216,22 @@ fn swarmui_seed(records: &[prompt_extract::Record]) -> Option<SeedValue> {
             continue;
         }
         let source = record.source.as_str();
-        let eligible = match record.keyword.as_deref() {
-            Some("parameters") => is_png_parameters_source(source),
-            Some("UserComment") | Some("Model") => is_exif_source(source),
-            _ => source == "JpegComment",
+        let candidate = match record.keyword.as_deref() {
+            Some("parameters") if is_png_parameters_source(source) => {
+                flat::swarmui_params(&record.body)
+            }
+            Some("UserComment") if is_exif_source(source) => {
+                if flat::parse_json_object(&record.body).is_some() {
+                    flat::swarmui_params(&record.body)
+                } else {
+                    None
+                }
+            }
+            Some("Model") if is_exif_source(source) => flat::swarmui_params(&record.body),
+            _ if source == "JpegComment" => flat::swarmui_params(&record.body),
+            _ => None,
         };
-        if !eligible {
-            continue;
-        }
-        let Some(params) = flat::swarmui_params(&record.body) else {
+        let Some(params) = candidate else {
             continue;
         };
         if flat::swarmui_pair(&params).is_none() {
@@ -262,21 +269,38 @@ fn comfyui_seed(candidates: &Candidates) -> Option<SeedValue> {
         if !resolution.extracted() {
             continue;
         }
-        for anchor in &resolution.anchors {
-            let Some(node) = graph.node(&anchor.node) else {
-                continue;
-            };
-            let input = node
-                .inputs
-                .get("seed")
-                .or_else(|| node.inputs.get("noise_seed"));
-            if let Some(Input::Lit(value)) = input {
-                return SeedValue::from_json(value);
-            }
-        }
-        return None;
+        return anchor_seed(&graph, &resolution.anchors);
     }
     None
+}
+
+/// ComfyUI の anchor 群から元 seed を決める。
+///
+/// 単一 anchor はリテラル入力のときだけ採用する。複数 anchor は全ての anchor が
+/// リテラル seed を持ち、かつ値が一致するときだけ採用する（不一致・欠落・リンク入力は
+/// 曖昧なため NULL）。
+fn anchor_seed(graph: &Graph, anchors: &[AnchorResolution]) -> Option<SeedValue> {
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut seeds = Vec::with_capacity(anchors.len());
+    for anchor in anchors {
+        let node = graph.node(&anchor.node)?;
+        let input = node
+            .inputs
+            .get("seed")
+            .or_else(|| node.inputs.get("noise_seed"))?;
+        let Input::Lit(value) = input else {
+            return None;
+        };
+        seeds.push(SeedValue::from_json(value)?);
+    }
+    let first = seeds.first()?.clone();
+    if seeds.iter().all(|seed| seed == &first) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 fn a1111_seed(text: &str) -> Option<SeedValue> {
@@ -295,7 +319,7 @@ fn a1111_parameter_line(text: &str) -> Option<&str> {
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
     let last = *lines.last()?;
@@ -329,7 +353,7 @@ fn split_parameter_fields(line: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{analyze, source_kind, source_name, RecordData, SourceKind};
+    use super::{a1111_seed, analyze, source_kind, source_name, RecordData, SourceKind};
     use fast_meta::Source;
 
     fn record(source: Source, keyword: &str, body: &str) -> RecordData {
@@ -390,6 +414,15 @@ mod tests {
         assert_eq!(analysis.source, SourceKind::Comfyui);
         assert_eq!(analysis.pos.as_deref(), Some("pos"));
         assert_eq!(analysis.neg.as_deref(), Some("neg"));
+    }
+
+    #[test]
+    fn a1111_seed_ignores_trailing_whitespace_lines() {
+        use crate::seed::SeedValue;
+        assert_eq!(
+            a1111_seed("pos\nNegative prompt: neg\nSteps: 20, Seed: 7777\n   \n\t"),
+            Some(SeedValue::Integer(7777))
+        );
     }
 
     #[test]

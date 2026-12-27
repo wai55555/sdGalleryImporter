@@ -167,3 +167,74 @@ fn comfyui_traversal_and_fallbacks() {
     assert_eq!(segments[2].3, "a1111 pos");
     assert_eq!(segments[2].4, "a1111 neg");
 }
+
+#[test]
+fn comfyui_multi_sampler_agreement_and_sampler_custom_are_explicit() {
+    let env = TestEnv::new("p4-comfy-current");
+    let gallery = env.work("work/g1");
+    // 実物: KSampler 2 個が同じ pos/neg を指す → 一致するので抽出
+    write(
+        &gallery,
+        "001.png",
+        &comfyui_png(COMFYUI_PROMPT_MULTI_SAMPLER),
+    );
+    // SamplerCustom は guider 等を経由して解決される（現行ライブラリの対象）
+    let sampler_custom = r#"{
+      "3": {"class_type":"SamplerCustom","inputs":{"positive":["7",0],"negative":["6",0]}},
+      "6": {"class_type":"CLIPTextEncode","inputs":{"text":"neg"}},
+      "7": {"class_type":"CLIPTextEncode","inputs":{"text":"pos"}}
+    }"#;
+    write(&gallery, "002.png", &comfyui_png(sampler_custom));
+    // 複数サンプラーの pos/neg が食い違う場合は未抽出
+    let disagree = r#"{
+      "1": {"class_type":"KSampler","inputs":{"positive":["3",0],"negative":["4",0],"seed":1}},
+      "2": {"class_type":"KSampler","inputs":{"positive":["5",0],"negative":["6",0],"seed":2}},
+      "3": {"class_type":"CLIPTextEncode","inputs":{"text":"pos a"}},
+      "4": {"class_type":"CLIPTextEncode","inputs":{"text":"neg a"}},
+      "5": {"class_type":"CLIPTextEncode","inputs":{"text":"pos b"}},
+      "6": {"class_type":"CLIPTextEncode","inputs":{"text":"neg b"}}
+    }"#;
+    write(&gallery, "003.png", &comfyui_png(disagree));
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let connection = open(&env.exe_dir.join("story.db"));
+
+    let (source, hash_value, segment, _, _) = page(&connection, "001.png");
+    assert_eq!(source, "comfyui");
+    assert!(hash_value.is_some(), "複数サンプラーが一致すれば抽出");
+    assert!(segment.is_some());
+
+    let (source, hash_value, segment, _, _) = page(&connection, "002.png");
+    assert_eq!(source, "comfyui");
+    assert_eq!(
+        hash_value.as_deref(),
+        Some(hash::pair_hash("pos", "neg").as_str()),
+        "SamplerCustom は現行の対象"
+    );
+    assert!(segment.is_some());
+
+    let (source, hash_value, segment, _, _) = page(&connection, "003.png");
+    assert_eq!(source, "comfyui");
+    assert!(
+        hash_value.is_none(),
+        "サンプラーの pos/neg が食い違えば未抽出"
+    );
+    assert!(segment.is_none());
+
+    let seed_value: rusqlite::types::Value = connection
+        .query_row(
+            "SELECT pl.origin_seed FROM placements pl
+             JOIN segments s ON s.id = pl.segment_id
+             JOIN pages p ON p.segment_id = s.id
+             WHERE p.file_name = '001.png'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        seed_value,
+        rusqlite::types::Value::Null,
+        "複数 anchor の seed が異なる場合は NULL"
+    );
+}

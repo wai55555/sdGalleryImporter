@@ -80,3 +80,4 @@ cargo run --release --example phase0_bench -- "E:\path\to\gallery"
 - 層分解（キャラ・画風・品質の分離）は行わない。列（`derived_from_line_id`）だけ用意する。
 - 画像の移動・コピー・改変は行わない。書き込みは txt サイドカー・DB・ログのみ。
 - seed は同一性判定に使わない。取り込み時は segment 先頭ページの元 seed を `placements.origin_seed` に生のまま保持する。試行回数・難易度の推定もしない。
+- 取り込み済みギャラリーは再実行で DB を書き換えないため、既存 placement の `origin_seed` が NULL の場合、再実行では自動で埋まりません（再取り込みには `galleries` 行の削除が必要）。

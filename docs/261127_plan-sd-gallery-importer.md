@@ -243,16 +243,15 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 |---|---|---|---|
 | novelai | PNG テキストチャンク | `Description` の本文 | `Comment`（JSON）の `uc` |
 | a1111 | PNG/JPEG 等の `parameters` テキスト | `Negative prompt:` 行より前 | `Negative prompt:` 行（REQ-6.2） |
-| comfyui | `prompt` キー（API 形式 JSON）等 | 辿りによる（REQ-6.4） | 辿りによる（REQ-6.4） |
-| swarmui | `sui_image_params`（JSON） | `prompt` | `negativeprompt` |
+| comfyui | `prompt`（API 形式）／`workflow`（UI 形式）／EXIF UserComment の JSON | 辿りによる（REQ-6.4） | 辿りによる（REQ-6.4） |
+| swarmui | `parameters`／EXIF UserComment／EXIF Model 内の `sui_image_params`（JSON） | `prompt` | `negativeprompt` |
 | invokeai | `invokeai_metadata`（JSON） | `positive_prompt` | `negative_prompt` |
-| invokeai（旧 sd-metadata） | PNG `sd-metadata`（JSON） | `image.prompt`（文字列はそのまま／配列は `(<prompt>:<weight>)` を `, ` 連結） | なし（空文字列） |
 
 - NovelAI の補足：`Description` が無い場合は `Comment`（JSON）の `prompt` を pos の代替とする。**NovelAI 判定の条件は「`Comment` が JSON として解析でき、`prompt` キーまたは `uc` キーを含むこと」で固定する**（`Description` 単独では NovelAI と判定しない。`Description` キーは他形式も使うため）。
-- **複数候補の優先順位**：1枚の画像に複数の形式の候補が共存する場合は、次の順で「最初に pos が取れた候補」を採用し、`source` はその形式とする。(1) NovelAI（上記の判定条件を満たす場合）→ (2) ComfyUI（`prompt` キーの辿りに成功した場合）→ (3) A1111（`parameters` 系レコード）→ (4) SwarmUI → (5) InvokeAI。どの候補でも pos が取れなければ未抽出とする。
-- InvokeAI の旧 `sd-metadata` 形式（Phase 3 で実装）の補足：キー構成は Phase 0 で実物確認済み。`image.prompt` が文字列ならそのまま pos とする。配列 `[{ "prompt": <文字列>, "weight": <数値> }, ...]` なら、各要素を `(<prompt>:<weight>)` として出現順に `, ` で連結する（例：`[{"prompt":"masterpiece","weight":1.0},{"prompt":"1girl","weight":0.8}]` → `(masterpiece:1.0), (1girl:0.8)`）。`weight` が無い（または数値でない）要素は `prompt` のみ、`prompt` が空の要素は飛ばす。連結結果が空なら未抽出。`neg` は常に空文字列（旧形式に負のプロンプトが無いため）。`image.prompt` が文字列でも配列でもない場合は未抽出。`weight` は JSON の数値を serde_json の標準表記で書く（`1.0` は `1.0`、`0.80` は `0.8`）。
+- **複数候補の優先順位**：1枚の画像に複数の形式の候補が共存する場合は、次の順で「最初に pos が取れた候補」を採用し、`source` はその形式とする。(1) NovelAI（上記の判定条件を満たす場合）→ (2) ComfyUI（`prompt`/`workflow`/UserComment JSON の辿りに成功した場合）→ (3) A1111（`parameters` 系レコード）→ (4) SwarmUI → (5) InvokeAI。どの候補でも pos が取れなければ未抽出とする。
+- 抽出の意味論は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.1）を正本とする。旧 InvokeAI `sd-metadata` 形式、および keyword 単体 `sui_image_params` のレコードはこのライブラリの対象外であり抽出しない（他候補が無ければ `source = 'unknown'`、未抽出）。
 - pos を採用して `source = 'unknown'` として取り込むのは、上記の全候補が不成立で、かつ単独の `Description` レコードの本文が存在する場合に限る。その本文を pos とし、neg は空とする。それ以外の場合（生成元が判定できず pos も採用できないページ）も、`source` には §4.3 の定義どおり `unknown` を記録したうえで未抽出とする。
-- `source` の決定規則の総括：fast_meta がレコードを1件も返さなかったページは `source = 'none'`。ただし、読み取り自体に失敗したページ（壊れた画像等）は、レコードの有無によらず `source = 'error'` とする（REQ-9.4）。生成元の判定自体ができなかったページ（Stealth レコードのみが返った場合を含む）は `source = 'unknown'`。生成元は判定できたが pos が取れなかったページは、その生成元を `source` に記録したうえで未抽出とする（REQ-6.3）。判定できた生成元が複数あり、どの候補からも pos が取れなかった場合は、複数候補の優先順位で最上位の判定済み生成元を `source` に記録する。生成元の判定は pos の取得成否とは独立に行う（例：`prompt` キーがあれば comfyui、Comment が NovelAI の JSON であれば novelai、と判定する）。
+- `source` の決定規則の総括：fast_meta がレコードを1件も返さなかったページは `source = 'none'`。ただし、読み取り自体に失敗したページ（壊れた画像等）は、レコードの有無によらず `source = 'error'` とする（REQ-9.4）。生成元の判定自体ができなかったページ（Stealth レコードのみが返った場合を含む）は `source = 'unknown'`。NovelAI / ComfyUI / SwarmUI / InvokeAI は生成元の判定が pos の取得成否と独立しており、pos が取れない場合も判定済みの生成元を `source` に記録する（複数判定時は優先順位の最上位。例：`prompt` キーがあれば comfyui、Comment が NovelAI の JSON であれば novelai）。A1111 は pos が取れた時点で `source = 'a1111'` が確定し、parameters が解釈できても pos が空の場合は A1111 判定済みとせず、他候補が無ければ `source = 'unknown'` とする。
 
 ### 6.2 A1111 の分割規則
 - **REQ-6.2** `parameters` テキストの分割は次のとおりとする：
@@ -264,27 +263,28 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
   - pos／neg 文字列の再構成：neg は `Negative prompt:` 行の接頭辞を取り除いた残りから始める。複数行の再結合は `\n` で行い、pos／neg とも末尾の改行は含めない（先頭・末尾のその他の空白はそのまま保持する）。
 
 ### 6.3 部分抽出の扱い
-- **REQ-6.3** **pos が抜ければ「抽出できた」ものとし、neg が無い／抜けない場合は neg = 空文字列とする**（例：NovelAI で `Comment` はあるが `uc` が無い画像、A1111 で `Negative prompt:` 行が無い画像。なお NovelAI で `Comment` 自体が欠け `Description` だけがある画像は、REQ-6.1 の最終規則により `source = 'unknown'` として取り込まれる）。pos が抜けない場合は未抽出とする（`source` には判定できた生成元を記録し、抽出できたかどうかは `prompt_hash` の有無で区別する）。
+- **REQ-6.3** **pos が抜ければ「抽出できた」ものとし、neg が無い／抜けない場合は neg = 空文字列とする**（例：NovelAI で `Comment` はあるが `uc` が無い画像、A1111 で `Negative prompt:` 行が無い画像。なお NovelAI で `Comment` 自体が欠け `Description` だけがある画像は、REQ-6.1 の最終規則により `source = 'unknown'` として取り込まれる）。pos が抜けない場合は未抽出とする（`source` は §6.1 の決定規則に従う。A1111 は `unknown`）。抽出できたかどうかは `prompt_hash` の有無で区別する。
 
-### 6.4 ComfyUI の辿り（ベストエフォート）
-- **REQ-6.4** fast_meta が抽出するのは `prompt`（API 形式のノードグラフ JSON）と `workflow` の raw テキストまでであり、pos/neg への分解は fast_meta の機能ではない。本ツール側で以下の規則で辿る：
-  - 対象データ：PNG テキストチャンクの `prompt` キー。また、JPEG／WebP で EXIF UserComment の中身が JSON オブジェクトである場合、および PNG の eXIf 由来 UserComment（REQ-6.7 で ComfyUI 候補に振り分けられたもの）も同じ対象とする。このとき、JSON が `prompt` メンバー（オブジェクト）を持つラッパ形式（`{"prompt": <グラフ>, "workflow": ...}`）であれば、その `prompt` メンバーの中身をグラフとして辿る（メンバーが無ければ JSON 自体をグラフとして扱う）。`workflow`（UI 形式）からの辿りは対象外。
-  - サンプラーノードの定義：`class_type` が `KSampler` / `KSamplerAdvanced` のいずれかで、`positive` / `negative` 入力を持つノード。`SamplerCustom` / `SamplerCustomAdvanced` は positive/negative 入力を持たず conditioning は guider 経由になるため、対象外とする。
-  - 辿りは**直接リンクのみ**とする：サンプラーノードの `positive`（または `negative`）入力のリンク先ノードが `CLIPTextEncode` であれば、その `inputs.text` を pos（または neg）とする。リンク先が CLIPTextEncode でない場合はそれ以上辿らない（Conditioning 結合等は対象外）。また `inputs.text` 自体が文字列でなく他ノードへのリンクである場合は、その方向は未抽出とする。
-  - サンプラーノードが複数ある場合は未抽出とする（どれが本線か決めない）。
+### 6.4 ComfyUI の辿り
+- **REQ-6.4** pos/neg の抽出は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.1）のテーブル駆動解決を正本とする。概要は次のとおり：
+  - 対象データ：PNG の `prompt`（API 形式）・`workflow`（UI 形式）、および JPEG／WebP／PNG eXIf の EXIF UserComment が JSON オブジェクトである場合。JSON が `prompt` メンバー（オブジェクト）を持つラッパ形式（`{"prompt": <グラフ>, "workflow": ...}`）であれば、その `prompt` メンバーの中身をグラフとして辿る。`workflow`（UI 形式）も抽出対象である。
+  - 解決：サンプラー等の anchor ノード（`KSampler` / `KSamplerAdvanced` / `SamplerCustom` / `SamplerCustomAdvanced` を含むライブラリの対応ノード表）から、guider・conditioning 結合・エンコーダ・テキスト入力を辿る。直接リンクに限らず、ライブラリが対応する範囲を辿る。
+  - 複数 anchor：すべての anchor が同じ pos/neg ペアに解決できれば抽出し、食い違う場合は未抽出（`anchor_mismatch`）。テキストが取れない場合も未抽出。
+  - フォールバック：ComfyUI 候補（`prompt`/`workflow`/UserComment JSON）が検出されていてグラフから pos を取れない場合に限り、同じ画像の `parameters`（A1111 形式）が非空の pos を持てばそれを採用する。このとき `source` は `comfyui` のままとする（REQ-6.7 の Trailing 経由でも同じ）。
   - pos だけ辿れた場合は REQ-6.3 を適用する（抽出済み、neg は空）。
   - 辿れなかった場合は未抽出として扱う。raw は txt に残るので人が読む記録は失われない（DB には raw を保持しない）。失敗しても取り込み全体は止めない。
-  - この方式は AI Meta Viewer に実装済みの辿りと同じ考え方だが、実装は本書の上記規則のみに従うこと（外部ツールのコードを根拠に読みに行かない）。
 
 ### 6.5 寸法とパラメータ
 - **REQ-6.5** 画像の実寸（`pages.width/height`）は fast_meta からは取得できない（ライブラリ API は寸法を返さない）。本ツールがファイルヘッダを直接読んで取得する：PNG は IHDR、JPEG は SOF マーカー、WebP は先頭ヘッダ（VP8/VP8L/VP8X）。どちらの形式として読むかの判定は拡張子ではなく、fast_meta の検出形式（`ScanOutcome.format`）に従う。取得できない場合は NULL とする。NovelAI の `Comment` JSON 内の width/height は生成パラメータであり実寸とは限らないため、実寸として流用しない。
-- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。例外として、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（正規化・型変換はしない。取得できないページ・形式では NULL）。取得元は形式ごとの抽出経路に合わせる（NovelAI の `Comment` の `seed`、A1111 の `Seed`、SwarmUI の `seed`、InvokeAI の `seed`、ComfyUI の sampler seed など）。その他の専用列は作らない（必要なら txt を見る）。
+- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。例外として、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（正規化・型変換はしない。取得できないページ・形式では NULL）。取得元は採用された pos/neg と同じレコード／グラフ・同じ候補順に従う（NovelAI の `Comment` の `seed`、A1111 の `Seed`、SwarmUI の `seed`、InvokeAI の `seed`、ComfyUI の sampler seed など）。ComfyUI では解決に使った anchor 群の seed を対象とし、anchor が1個なら `seed` または `noise_seed` のリテラル値のみ採用する（リンク入力は辿らず NULL）。anchor が複数なら、すべての anchor がリテラル seed を持ち値が一致する場合のみ採用し、不一致・欠落・リンク入力があれば NULL とする（曖昧な値を保存しない）。その他の専用列は作らない（必要なら txt を見る）。
 - **REQ-6.7** `parameters` キーワードレコード以外のレコードの振り分け：fast_meta の `parameters` キーワードレコードは PNG から届く（テキストチャンク、または末尾付加データの Trailing 経由）。それ以外の経路で届いたレコード（JPEG／WebP の各レコード、および PNG の eXIf 由来レコードを含む）は、中身で振り分ける。振り分けの判定はレコードの Source と keyword の組で行い、**XMP 由来（Source が `*Xmp`）のレコードは振り分け対象外**とする（XMP の `UserComment` 等、同名 keyword のレコードを誤って候補にしないため）。なお REQ-6.1 の「単独の `Description` レコード」は PNG テキストチャンク由来の keyword = `Description` のレコードを指し、XMP 由来の keyword = `description` は含まない：
   - COM セグメント由来のレコードで、本文が `parameters` 形式（REQ-6.2 の分割規則が適用できる形）であれば A1111 候補とする。
   - EXIF UserComment 由来のレコードで、中身が JSON オブジェクトであれば ComfyUI 候補（REQ-6.4 の辿り対象）とし、`parameters` 形式テキストであれば A1111 候補とする。
   - EXIF UserComment 由来の JSON に `sui_image_params` キーがあれば、その値（JSON）を SwarmUI 候補とし、REQ-6.1 の表のキー（`prompt` / `negativeprompt`）で読む。
   - EXIF Model（タグ 0x0110）由来のレコードで、中身が `sui_image_params` を含む JSON であれば SwarmUI 候補とし、同じキーで読む（SwarmUI の旧形式とされるもの。この形式は Phase 0 で実物確認する。未確認の間も候補として実装してよい。実物が存在しなければ、この経路は単に発火しない）。
   - EXIF ImageDescription（タグ 0x010E）由来のレコードで、本文が `parameters` 形式であれば A1111 候補とする。
+  - `parameters` 本文が JSON オブジェクトの場合、`sui_image_params` を持てば SwarmUI 候補とし、持たなければ A1111 候補にしない。
+  - Trailing 付加データでは fast_meta が本文中の `prompt` も keyword レコードとして返すことがある。このとき ComfyUI 候補が検出され、グラフとして解釈できなければ REQ-6.4 の parameters フォールバックにより `source = 'comfyui'` で pos/neg を採用する。
   - 振り分けた後の優先順位は REQ-6.1 の複数候補の順に従う。
 
 ---
@@ -343,6 +343,7 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 - **REQ-9.1** ギャラリーの同一性は `root_path` の一意性で判定する。`root_path` には**正規化済み絶対パス**を格納する。正規化の規則：まず `std::fs::canonicalize` で実パスを解決し（ジャンクション／シンボリックリンク／subst 等の別表記を吸収する）、先頭の `\\?\` プレフィクスを除去し、区切り文字を `\` に統一し、末尾の区切りを（ドライブルートを除き）除去し、全体を小文字化する（Windows のパスは大小文字を区別しないため）。子ギャラリーの `root_path` も文字列連結では組み立てず、そのフォルダ自身に同じ正規化（canonicalize からの一連の手順）を適用して決める（サブフォルダ自体がジャンクションの場合でも実パスで一意になる。`galleries.name` には元の表記のフォルダ名を保持する）。内容のハッシュによる同一性判定はしない。
 - **REQ-9.2** 再取り込みの判定は**ギャラリー（リーフ／コンテナ）単位**で行う。取り込み済みのリーフを再度渡された場合は **DB 書き込みのみ**をスキップし、ログに「取り込み済みのためスキップ」と記録する。txt 処理（§5、REQ-5.3 の判定と出力）は通常どおり行う（取り込み後に txt が削除・欠落したギャラリーを再投入すれば txt が復活する）。コンテナを再度渡された場合はコンテナ自体は再利用し、配下を再走査して、未取り込みの子だけを処理する（後から子フォルダが増えた場合に対応するため）。再利用した既存の `galleries` 行の `import_run_id` と `imported_at` は変更しない（最初に取り込んだ実行を指し続ける）。
 - 取り込み済みリーフについて、役割が変わらない範囲での内容変化（直下の画像の追加・削除）は検出も追随もしない。DB は変更せず、txt 処理だけが現在のフォルダ内容に対して行われる。取り込み直したい場合は、別フォルダとして渡すか、既存の `galleries` 行を削除してから渡すことになる（本ツールの範囲外の操作）。
+- 取り込み済みリーフの再実行では DB 書き込みをスキップするため、既存の `placements.origin_seed` は変更されない（NULL のままでも自動では埋まらない）。元 seed を反映し直す場合は既存 `galleries` 行を削除して再取り込みする（本ツールの範囲外）。
 - 既存行の役割（リーフ／コンテナ）と、現在のフォルダ内容による判定（REQ-3.2）が食い違う場合の規則：既存行がコンテナ（`story_id = NULL`）で現在はリーフと判定された場合は、その行をリーフとして取り込む（下書きストーリーを後付けで生成する）。この変換の場合は、その行の `import_run_id` と `imported_at` を変換した実行のものに更新する（リーフとしての新規取り込みだからであり、前段の「変更しない」規則は再利用＝スキップ／再走査の場合のものである）。既存行がリーフ（story あり）で現在はコンテナと判定された場合は、リーフとしての取り込み済みを優先し、DB 書き込みは行わず、配下の子走査のみを行う（`--recursive` の混成形と同じ扱い）。`--recursive` 指定時は、取り込み済みリーフであっても配下の子走査は行う（リーフ自体の DB 再取り込みはしない）。
 - **REQ-9.3** フォルダを移動したら別ギャラリーとして扱う（パスが変わるため）。これは仕様であり、移動前の gallery との紐付け直しは本ツールの範囲外とする。
 
