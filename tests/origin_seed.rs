@@ -752,3 +752,81 @@ fn seed_paths_for_jpeg_webp_trailing_and_workflow() {
         );
     }
 }
+
+#[test]
+fn novelai_jpeg_comment_seed_is_extracted() {
+    let env = TestEnv::new("origin-seed-novelai-com");
+    let gallery = env.work("work/g1");
+    let direct = json!({
+        "prompt": "com jpeg pos",
+        "uc": "com jpeg neg",
+        "seed": 123456,
+        "steps": 28,
+        "scale": 5.1
+    })
+    .to_string();
+    write(
+        &gallery,
+        "001.jpg",
+        &jpeg(&JpegSpec {
+            width: 512,
+            height: 512,
+            comment: Some(direct),
+            ..JpegSpec::default()
+        }),
+    );
+    let nested = json!({
+        "prompt": "nested prompt",
+        "uc": "pack neg",
+        "seed": "0077"
+    })
+    .to_string();
+    let pack = json!({"Comment": nested, "Description": "pack desc"}).to_string();
+    write(
+        &gallery,
+        "002.jpg",
+        &jpeg(&JpegSpec {
+            width: 512,
+            height: 512,
+            comment: Some(pack),
+            ..JpegSpec::default()
+        }),
+    );
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let details = placement_details(&env.exe_dir.join("story.db"));
+    assert_eq!(details.len(), 2);
+    assert_eq!(
+        (
+            details[0].source.as_str(),
+            details[0].prompt_full.as_str(),
+            details[0].negative_full.as_str(),
+            details[0].value.clone(),
+            details[0].type_name.as_str()
+        ),
+        (
+            "novelai",
+            "com jpeg pos",
+            "com jpeg neg",
+            Value::Integer(123456),
+            "integer"
+        )
+    );
+    assert_eq!(
+        (
+            details[1].source.as_str(),
+            details[1].prompt_full.as_str(),
+            details[1].negative_full.as_str(),
+            details[1].value.clone(),
+            details[1].type_name.as_str()
+        ),
+        (
+            "novelai",
+            "pack desc",
+            "pack neg",
+            Value::Text("0077".to_string()),
+            "text"
+        )
+    );
+}

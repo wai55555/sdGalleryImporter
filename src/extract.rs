@@ -194,20 +194,38 @@ fn novelai_seed(records: &[prompt_extract::Record], candidates: &Candidates) -> 
         if record.is_xmp() {
             continue;
         }
-        if record.source != "PngText" || record.keyword.as_deref() != Some("Comment") {
-            continue;
-        }
-        let Some(object) = flat::parse_json_object(&record.body) else {
-            continue;
-        };
-        if object.get("prompt").is_none() && object.get("uc").is_none() {
-            continue;
-        }
-        if flat::novelai_pair(&record.body, candidates.description.as_deref()).is_some() {
-            return object.get("seed").and_then(SeedValue::from_json);
+        let source = record.source.as_str();
+        if source == "PngText" && record.keyword.as_deref() == Some("Comment") {
+            let Some(object) = flat::parse_json_object(&record.body) else {
+                continue;
+            };
+            if object.get("prompt").is_none() && object.get("uc").is_none() {
+                continue;
+            }
+            if flat::novelai_pair(&record.body, candidates.description.as_deref()).is_some() {
+                return object.get("seed").and_then(SeedValue::from_json);
+            }
+        } else if source == "JpegComment"
+            && flat::is_novelai_settings_json(&record.body)
+            && flat::novelai_comment_pair(&record.body).is_some()
+        {
+            return novelai_jpeg_comment_seed(&record.body);
         }
     }
     None
+}
+
+fn novelai_jpeg_comment_seed(body: &str) -> Option<SeedValue> {
+    let object = flat::parse_json_object(body)?;
+    if object.get("prompt").is_some() || object.get("uc").is_some() {
+        return object.get("seed").and_then(SeedValue::from_json);
+    }
+    if let Some(serde_json::Value::String(nested)) = object.get("Comment") {
+        if let Some(nested_object) = flat::parse_json_object(nested) {
+            return nested_object.get("seed").and_then(SeedValue::from_json);
+        }
+    }
+    object.get("seed").and_then(SeedValue::from_json)
 }
 
 fn swarmui_seed(records: &[prompt_extract::Record]) -> Option<SeedValue> {

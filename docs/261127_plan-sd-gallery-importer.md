@@ -241,15 +241,15 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 
 | 生成元 (source) | 格納場所 | pos | neg |
 |---|---|---|---|
-| novelai | PNG テキストチャンク | `Description` の本文 | `Comment`（JSON）の `uc` |
+| novelai | PNG テキストチャンク / JPEG COM（NovelAI 設定 JSON） | `Description` の本文（JPEG COM は `prompt`、パック形式は `Description`） | `Comment`（JSON）の `uc`（JPEG COM は `uc`） |
 | a1111 | PNG/JPEG 等の `parameters` テキスト | `Negative prompt:` 行より前 | `Negative prompt:` 行（REQ-6.2） |
 | comfyui | `prompt`（API 形式）／`workflow`（UI 形式）／EXIF UserComment の JSON | 辿りによる（REQ-6.4） | 辿りによる（REQ-6.4） |
 | swarmui | `parameters`／EXIF UserComment／EXIF Model 内の `sui_image_params`（JSON） | `prompt` | `negativeprompt` |
 | invokeai | `invokeai_metadata`（JSON） | `positive_prompt` | `negative_prompt` |
 
-- NovelAI の補足：`Description` が無い場合は `Comment`（JSON）の `prompt` を pos の代替とする。**NovelAI 判定の条件は「`Comment` が JSON として解析でき、`prompt` キーまたは `uc` キーを含むこと」で固定する**（`Description` 単独では NovelAI と判定しない。`Description` キーは他形式も使うため）。
+- NovelAI の補足：`Description` が無い場合は `Comment`（JSON）の `prompt` を pos の代替とする。**PNG の NovelAI 判定の条件は「`Comment` が JSON として解析でき、`prompt` キーまたは `uc` キーを含むこと」で固定する**（`Description` 単独では NovelAI と判定しない。`Description` キーは他形式も使うため）。JPEG COM の NovelAI 設定 JSON の判定・抽出条件は REQ-6.7 の COM 記述による。
 - **複数候補の優先順位**：1枚の画像に複数の形式の候補が共存する場合は、次の順で「最初に pos が取れた候補」を採用し、`source` はその形式とする。(1) NovelAI（上記の判定条件を満たす場合）→ (2) ComfyUI（`prompt`/`workflow`/UserComment JSON の辿りに成功した場合）→ (3) A1111（`parameters` 系レコード）→ (4) SwarmUI → (5) InvokeAI。どの候補でも pos が取れなければ未抽出とする。
-- 抽出の意味論は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.1）を正本とする。旧 InvokeAI `sd-metadata` 形式、および keyword 単体 `sui_image_params` のレコードはこのライブラリの対象外であり抽出しない（他候補が無ければ `source = 'unknown'`、未抽出）。
+- 抽出の意味論は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.2）を正本とする。旧 InvokeAI `sd-metadata` 形式、および keyword 単体 `sui_image_params` のレコードはこのライブラリの対象外であり抽出しない（他候補が無ければ `source = 'unknown'`、未抽出）。
 - pos を採用して `source = 'unknown'` として取り込むのは、上記の全候補が不成立で、かつ単独の `Description` レコードの本文が存在する場合に限る。その本文を pos とし、neg は空とする。それ以外の場合（生成元が判定できず pos も採用できないページ）も、`source` には §4.3 の定義どおり `unknown` を記録したうえで未抽出とする。
 - `source` の決定規則の総括：fast_meta がレコードを1件も返さなかったページは `source = 'none'`。ただし、読み取り自体に失敗したページ（壊れた画像等）は、レコードの有無によらず `source = 'error'` とする（REQ-9.4）。生成元の判定自体ができなかったページ（Stealth レコードのみが返った場合を含む）は `source = 'unknown'`。NovelAI / ComfyUI / SwarmUI / InvokeAI は生成元の判定が pos の取得成否と独立しており、pos が取れない場合も判定済みの生成元を `source` に記録する（複数判定時は優先順位の最上位。例：`prompt` キーがあれば comfyui、Comment が NovelAI の JSON であれば novelai）。A1111 は pos が取れた時点で `source = 'a1111'` が確定し、parameters が解釈できても pos が空の場合は A1111 判定済みとせず、他候補が無ければ `source = 'unknown'` とする。
 
@@ -266,7 +266,7 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 - **REQ-6.3** **pos が抜ければ「抽出できた」ものとし、neg が無い／抜けない場合は neg = 空文字列とする**（例：NovelAI で `Comment` はあるが `uc` が無い画像、A1111 で `Negative prompt:` 行が無い画像。なお NovelAI で `Comment` 自体が欠け `Description` だけがある画像は、REQ-6.1 の最終規則により `source = 'unknown'` として取り込まれる）。pos が抜けない場合は未抽出とする（`source` は §6.1 の決定規則に従う。A1111 は `unknown`）。抽出できたかどうかは `prompt_hash` の有無で区別する。
 
 ### 6.4 ComfyUI の辿り
-- **REQ-6.4** pos/neg の抽出は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.1）のテーブル駆動解決を正本とする。概要は次のとおり：
+- **REQ-6.4** pos/neg の抽出は共通抽出ライブラリ `prompt_extract`（semantics_version 0.2.2）のテーブル駆動解決を正本とする。概要は次のとおり：
   - 対象データ：PNG の `prompt`（API 形式）・`workflow`（UI 形式）、および JPEG／WebP／PNG eXIf の EXIF UserComment が JSON オブジェクトである場合。JSON が `prompt` メンバー（オブジェクト）を持つラッパ形式（`{"prompt": <グラフ>, "workflow": ...}`）であれば、その `prompt` メンバーの中身をグラフとして辿る。`workflow`（UI 形式）も抽出対象である。
   - 解決：サンプラー等の anchor ノード（`KSampler` / `KSamplerAdvanced` / `SamplerCustom` / `SamplerCustomAdvanced` を含むライブラリの対応ノード表）から、guider・conditioning 結合・エンコーダ・テキスト入力を辿る。直接リンクに限らず、ライブラリが対応する範囲を辿る。
   - 複数 anchor：すべての anchor が同じ pos/neg ペアに解決できれば抽出し、食い違う場合は未抽出（`anchor_mismatch`）。テキストが取れない場合も未抽出。
@@ -276,9 +276,9 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 
 ### 6.5 寸法とパラメータ
 - **REQ-6.5** 画像の実寸（`pages.width/height`）は fast_meta からは取得できない（ライブラリ API は寸法を返さない）。本ツールがファイルヘッダを直接読んで取得する：PNG は IHDR、JPEG は SOF マーカー、WebP は先頭ヘッダ（VP8/VP8L/VP8X）。どちらの形式として読むかの判定は拡張子ではなく、fast_meta の検出形式（`ScanOutcome.format`）に従う。取得できない場合は NULL とする。NovelAI の `Comment` JSON 内の width/height は生成パラメータであり実寸とは限らないため、実寸として流用しない。
-- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。例外として、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（正規化・型変換はしない。取得できないページ・形式では NULL）。取得元は採用された pos/neg と同じレコード／グラフ・同じ候補順に従う（NovelAI の `Comment` の `seed`、A1111 の `Seed`、SwarmUI の `seed`、InvokeAI の `seed`、ComfyUI の sampler seed など）。ComfyUI では解決に使った anchor 群の seed を対象とし、anchor が1個なら `seed` または `noise_seed` のリテラル値のみ採用する（リンク入力は辿らず NULL）。anchor が複数なら、すべての anchor がリテラル seed を持ち値が一致する場合のみ採用し、不一致・欠落・リンク入力があれば NULL とする（曖昧な値を保存しない）。その他の専用列は作らない（必要なら txt を見る）。
+- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。例外として、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（正規化・型変換はしない。取得できないページ・形式では NULL）。取得元は採用された pos/neg と同じレコード／グラフ・同じ候補順に従う（NovelAI の `Comment` または JPEG COM 設定 JSON の `seed`、A1111 の `Seed`、SwarmUI の `seed`、InvokeAI の `seed`、ComfyUI の sampler seed など。NovelAI のパック形式では `Comment` 内の JSON の `seed`）。ComfyUI では解決に使った anchor 群の seed を対象とし、anchor が1個なら `seed` または `noise_seed` のリテラル値のみ採用する（リンク入力は辿らず NULL）。anchor が複数なら、すべての anchor がリテラル seed を持ち値が一致する場合のみ採用し、不一致・欠落・リンク入力があれば NULL とする（曖昧な値を保存しない）。その他の専用列は作らない（必要なら txt を見る）。
 - **REQ-6.7** `parameters` キーワードレコード以外のレコードの振り分け：fast_meta の `parameters` キーワードレコードは PNG から届く（テキストチャンク、または末尾付加データの Trailing 経由）。それ以外の経路で届いたレコード（JPEG／WebP の各レコード、および PNG の eXIf 由来レコードを含む）は、中身で振り分ける。振り分けの判定はレコードの Source と keyword の組で行い、**XMP 由来（Source が `*Xmp`）のレコードは振り分け対象外**とする（XMP の `UserComment` 等、同名 keyword のレコードを誤って候補にしないため）。なお REQ-6.1 の「単独の `Description` レコード」は PNG テキストチャンク由来の keyword = `Description` のレコードを指し、XMP 由来の keyword = `description` は含まない：
-  - COM セグメント由来のレコードで、本文が `parameters` 形式（REQ-6.2 の分割規則が適用できる形）であれば A1111 候補とする。
+  - COM セグメント由来のレコードは、本文が NovelAI 設定 JSON の条件を満たせば NovelAI 候補とする。条件は「設定キー（`uc` / `sampler` / `scale` / `seed` / `steps` / `strength` / `noise` / `noise_schedule` / `sm` / `sm_dyn` / `n_samples` / `cfg_rescale`）を 2 個以上持つ JSON オブジェクト」または「`Comment`（JSON 文字列）と `Description` を持つパック形式」。pos は `prompt`（パック形式では `Description`）、neg は `uc`、seed は同じ設定 JSON の `seed`（パック形式では `Comment` 内の JSON の `seed`）を生のまま使う。それ以外で `sui_image_params` を含む JSON なら SwarmUI 候補、本文が `parameters` 形式（REQ-6.2 の分割規則が適用できる形）であれば A1111 候補とする。
   - EXIF UserComment 由来のレコードで、中身が JSON オブジェクトであれば ComfyUI 候補（REQ-6.4 の辿り対象）とし、`parameters` 形式テキストであれば A1111 候補とする。
   - EXIF UserComment 由来の JSON に `sui_image_params` キーがあれば、その値（JSON）を SwarmUI 候補とし、REQ-6.1 の表のキー（`prompt` / `negativeprompt`）で読む。
   - EXIF Model（タグ 0x0110）由来のレコードで、中身が `sui_image_params` を含む JSON であれば SwarmUI 候補とし、同じキーで読む（SwarmUI の旧形式とされるもの。この形式は Phase 0 で実物確認する。未確認の間も候補として実装してよい。実物が存在しなければ、この経路は単に発火しない）。
