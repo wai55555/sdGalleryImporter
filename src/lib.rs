@@ -11,6 +11,7 @@ pub mod logger;
 pub mod natural;
 pub mod paths;
 pub mod runner;
+pub mod seed;
 pub mod txt;
 
 /// クレートのバージョン。

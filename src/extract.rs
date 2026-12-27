@@ -2,9 +2,14 @@
 //!
 //! Phase 2 では NovelAI のみを抽出する。他形式の判定・抽出は Phase 3/4 で追加する。
 
+use crate::seed::SeedValue;
 use fast_meta::{
     extract_to_writer, scan_file, Format, RecordSink, RecordView, ScanOptions, Source,
 };
+use prompt_extract::flat::{self, Candidates};
+use prompt_extract::graph::{normalize, Input};
+use prompt_extract::records::{is_exif_source, is_png_parameters_source};
+use prompt_extract::resolver::Resolver;
 
 #[derive(Debug, Clone)]
 pub struct RecordData {
@@ -92,8 +97,9 @@ pub struct Analysis {
     pub source: SourceKind,
     pub pos: Option<String>,
     pub neg: Option<String>,
+    /// segment 先頭ページの元 seed（生の型）。取得できない場合は None。
+    pub seed: Option<SeedValue>,
 }
-
 
 /// fast_meta の `Source` → 本ライブラリの Source 名（文字列）。
 fn source_name(source: Source) -> &'static str {
@@ -142,11 +148,183 @@ pub fn analyze(records: &[RecordData]) -> Analysis {
         })
         .collect();
     let result = prompt_extract::extract(&converted);
+    let source = source_kind(result.source);
+    let seed = if result.pos.is_some() {
+        let candidates = flat::collect(&converted);
+        let provenance_kind = result
+            .provenance
+            .get("kind")
+            .and_then(|value| value.as_str());
+        extract_seed(source, provenance_kind, &converted, &candidates)
+    } else {
+        None
+    };
     Analysis {
-        source: source_kind(result.source),
+        source,
         pos: result.pos,
         neg: result.neg,
+        seed,
     }
+}
+
+fn extract_seed(
+    source: SourceKind,
+    provenance_kind: Option<&str>,
+    records: &[prompt_extract::Record],
+    candidates: &Candidates,
+) -> Option<SeedValue> {
+    match source {
+        SourceKind::Novelai => novelai_seed(records, candidates),
+        SourceKind::Comfyui => {
+            if provenance_kind == Some("comfyui.parameters_fallback") {
+                candidates.a1111.first().and_then(|text| a1111_seed(text))
+            } else {
+                comfyui_seed(candidates)
+            }
+        }
+        SourceKind::A1111 => candidates.a1111.first().and_then(|text| a1111_seed(text)),
+        SourceKind::Swarmui => swarmui_seed(records),
+        SourceKind::Invokeai => invokeai_seed(records),
+        _ => None,
+    }
+}
+
+fn novelai_seed(records: &[prompt_extract::Record], candidates: &Candidates) -> Option<SeedValue> {
+    for record in records {
+        if record.is_xmp() {
+            continue;
+        }
+        if record.source != "PngText" || record.keyword.as_deref() != Some("Comment") {
+            continue;
+        }
+        let Some(object) = flat::parse_json_object(&record.body) else {
+            continue;
+        };
+        if object.get("prompt").is_none() && object.get("uc").is_none() {
+            continue;
+        }
+        if flat::novelai_pair(&record.body, candidates.description.as_deref()).is_some() {
+            return object.get("seed").and_then(SeedValue::from_json);
+        }
+    }
+    None
+}
+
+fn swarmui_seed(records: &[prompt_extract::Record]) -> Option<SeedValue> {
+    for record in records {
+        if record.is_xmp() {
+            continue;
+        }
+        let source = record.source.as_str();
+        let eligible = match record.keyword.as_deref() {
+            Some("parameters") => is_png_parameters_source(source),
+            Some("UserComment") | Some("Model") => is_exif_source(source),
+            _ => source == "JpegComment",
+        };
+        if !eligible {
+            continue;
+        }
+        let Some(params) = flat::swarmui_params(&record.body) else {
+            continue;
+        };
+        if flat::swarmui_pair(&params).is_none() {
+            continue;
+        }
+        return params.get("seed").and_then(SeedValue::from_json);
+    }
+    None
+}
+
+fn invokeai_seed(records: &[prompt_extract::Record]) -> Option<SeedValue> {
+    for record in records {
+        if record.is_xmp() {
+            continue;
+        }
+        if record.keyword.as_deref() != Some("invokeai_metadata") {
+            continue;
+        }
+        if flat::invokeai_pair(&record.body).is_none() {
+            continue;
+        }
+        return flat::parse_json_object(&record.body)
+            .and_then(|object| object.get("seed").and_then(SeedValue::from_json));
+    }
+    None
+}
+
+fn comfyui_seed(candidates: &Candidates) -> Option<SeedValue> {
+    for (kind, body) in &candidates.comfy {
+        let Some(graph) = normalize(kind, body) else {
+            continue;
+        };
+        let mut resolver = Resolver::new(&graph);
+        let resolution = resolver.resolve();
+        if !resolution.extracted() {
+            continue;
+        }
+        for anchor in &resolution.anchors {
+            let Some(node) = graph.node(&anchor.node) else {
+                continue;
+            };
+            let input = node
+                .inputs
+                .get("seed")
+                .or_else(|| node.inputs.get("noise_seed"));
+            if let Some(Input::Lit(value)) = input {
+                return SeedValue::from_json(value);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn a1111_seed(text: &str) -> Option<SeedValue> {
+    let line = a1111_parameter_line(text)?;
+    for field in split_parameter_fields(line) {
+        let field = field.trim_start();
+        if let Some(value) = field.strip_prefix("Seed:") {
+            return SeedValue::from_a1111_text(value);
+        }
+    }
+    None
+}
+
+fn a1111_parameter_line(text: &str) -> Option<&str> {
+    let mut lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let last = *lines.last()?;
+    last.starts_with("Steps:").then_some(last)
+}
+
+/// カンマ区切りのパラメータ行を、引用符内のカンマを避けて分割する。
+fn split_parameter_fields(line: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                fields.push(&line[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(&line[start..]);
+    fields
 }
 
 #[cfg(test)]
@@ -176,7 +354,11 @@ mod tests {
     fn novelai_description_and_uc() {
         let records = vec![
             record(Source::PngText, "Description", "pos text"),
-            record(Source::PngText, "Comment", r#"{"prompt":"p","uc":"neg text"}"#),
+            record(
+                Source::PngText,
+                "Comment",
+                r#"{"prompt":"p","uc":"neg text"}"#,
+            ),
         ];
         let analysis = analyze(&records);
         assert_eq!(analysis.source, SourceKind::Novelai);
@@ -251,7 +433,11 @@ mod tests {
         }"#;
         let records = vec![
             record(Source::PngText, "prompt", graph),
-            record(Source::PngText, "parameters", "pos text\nNegative prompt: neg text"),
+            record(
+                Source::PngText,
+                "parameters",
+                "pos text\nNegative prompt: neg text",
+            ),
         ];
         let analysis = analyze(&records);
         assert_eq!(analysis.source, SourceKind::Comfyui);

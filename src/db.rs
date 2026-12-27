@@ -6,6 +6,7 @@
 
 use crate::hash;
 use crate::import::{ImportCounts, ImportedLeaf, LeafPlan, SegmentPlan, SegmentRowInfo};
+use crate::seed::SeedValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
@@ -118,6 +119,8 @@ impl Database {
             "segment_id",
             "INTEGER REFERENCES segments(id)",
         )?;
+        // 生の値（整数・文字列・-1 等）を型変換せず保持するため BLOB アフィニティにする。
+        add_column(&transaction, "placements", "origin_seed", "BLOB")?;
         add_column(
             &transaction,
             "stories",
@@ -346,12 +349,19 @@ impl Database {
                 .map_err(|error| format!("pages を作成できない ({}): {error}", page.file_name))?;
         }
 
-        for row in &segment_rows {
+        for (row, segment) in segment_rows.iter().zip(plan.segments.iter()) {
             transaction
                 .execute(
-                    "INSERT INTO placements (story_id, line_id, ord, repeat, segment_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![story_id, row.line_id, row.seq, row.run_length, row.id],
+                    "INSERT INTO placements (story_id, line_id, ord, repeat, segment_id, origin_seed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        story_id,
+                        row.line_id,
+                        row.seq,
+                        row.run_length,
+                        row.id,
+                        seed_to_sql(segment.origin_seed.as_ref())
+                    ],
                 )
                 .map_err(|error| format!("placements を作成できない: {error}"))?;
         }
@@ -423,6 +433,16 @@ impl Database {
             unreadable,
             unextracted,
         })
+    }
+}
+
+fn seed_to_sql(seed: Option<&SeedValue>) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match seed {
+        None => Value::Null,
+        Some(SeedValue::Integer(value)) => Value::Integer(*value),
+        Some(SeedValue::Real(value)) => Value::Real(*value),
+        Some(SeedValue::Text(value)) => Value::Text(value.clone()),
     }
 }
 
@@ -596,7 +616,8 @@ CREATE TABLE IF NOT EXISTS placements (
   line_id INTEGER NOT NULL REFERENCES lines(id),
   ord INTEGER NOT NULL,
   repeat INTEGER NOT NULL DEFAULT 1,
-  extra TEXT NOT NULL DEFAULT '', extra_neg TEXT NOT NULL DEFAULT ''
+  extra TEXT NOT NULL DEFAULT '', extra_neg TEXT NOT NULL DEFAULT '',
+  origin_seed BLOB
 );
 CREATE TABLE IF NOT EXISTS import_runs (
   id INTEGER PRIMARY KEY,

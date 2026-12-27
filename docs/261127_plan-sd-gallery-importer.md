@@ -38,7 +38,7 @@
 ### 1.2 非目的（捨てたもの）
 - **層分解（全文からキャラ・画風・品質を取り除いてシチュエーションだけにすること）は本ツールで行わない。** 取り込みは全文のまま。分解したくなったら、分解結果を新しい行として作り、元行へのリンク（`derived_from_line_id`）を張る運用であり、その操作はフロントエンド側／手作業の担当。本ツールは器（列）だけ用意する。
 - **試行回数・難易度の推定はしない。** 売り物の CG 集は AI 絵特有の打率でハズレを除去済みであり、残った枚数から元の試行回数は原理的に復元できない。復元できるのは「発表された枚数」だけであり、それは §7 の segment / repeat として扱う。
-- **seed は参照しない。** 同じモデル／ワークフローを使うわけではないため、seed を DB の列・照合キー・代表選定に一切使わない。seed を見たくなったら txt を見る（txt には抽出結果がそのまま残る）。
+- **seed は同一性判定・照合に使わない。** 同じモデル／ワークフローを使うわけではないため、seed を照合キー・代表選定に使わない。ただし取り込み時は、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（再現用。正規化・変換はしない。取得できない場合は NULL）。
 - **差分画像（同一シチュエーションの微差分）の検出はしない。** そのような混入はまず無い前提とする。
 - **プロンプト文字列の正規化はしない**（REQ-7.2）。表記ゆれが実際に観測されたら、その時点で別途導入を検討する。本書の範囲では入れない。
 - **Stealth 埋め込み（PNG の `stealth_pnginfo` / `stealth_pngcomp`）からの pos/neg 抽出は対象外とする。** fast_meta は Stealth レコードを返すが、本ツールでは §6 の抽出入力に含めない。Stealth しかメタデータが無い画像は未抽出として扱う（txt には Stealth レコードも出力されるので、人が読む記録としては残る）。
@@ -127,7 +127,8 @@ placements(                   -- 配置（ストーリー内での行の使わ�
   line_id INTEGER NOT NULL REFERENCES lines(id),
   ord INTEGER NOT NULL,       -- 並び順。0始まり（REQ-4.5）
   repeat INTEGER NOT NULL DEFAULT 1,        -- 数値。行マスタではなく配置の属性
-  extra TEXT NOT NULL DEFAULT '', extra_neg TEXT NOT NULL DEFAULT ''
+  extra TEXT NOT NULL DEFAULT '', extra_neg TEXT NOT NULL DEFAULT '',
+  origin_seed BLOB                          -- segment 先頭ページの元 seed（生の値）。取得できない場合は NULL
 )
 ```
 
@@ -198,6 +199,7 @@ ALTER TABLE lines ADD COLUMN prompt_hash TEXT;            -- REQ-4.1
 ALTER TABLE lines ADD COLUMN derived_from_line_id INTEGER REFERENCES lines(id);  -- 分解の派生行用（§1.2）
 ALTER TABLE lines ADD COLUMN origin TEXT;                 -- 'cg_import' / 'llm' / 'manual'
 ALTER TABLE placements ADD COLUMN segment_id INTEGER REFERENCES segments(id);   -- 出自の追跡
+ALTER TABLE placements ADD COLUMN origin_seed BLOB;                             -- 元 seed（生の値・型変換なし）
 ALTER TABLE stories ADD COLUMN origin_gallery_id INTEGER REFERENCES galleries(id);
 CREATE INDEX idx_lines_prompt_hash ON lines(prompt_hash);
 ```
@@ -208,7 +210,7 @@ CREATE INDEX idx_lines_prompt_hash ON lines(prompt_hash);
   - スキーマ用意・バックフィル・索引作成は**全体を1トランザクション**で行う。異常終了した場合はロールバックされ、バックフィルだけが残るような中途半端な状態にはならない。
   - 日時列（`import_runs.started_at` / `finished_at`、`galleries.imported_at`）は ISO 8601 形式で、実行環境のローカル時刻（タイムゾーンオフセット付き）で記録する。
 - **REQ-4.4** DB 書き込みのトランザクション単位は**リーフギャラリー1件**とする（コンテナ配下全体を1単位にはしない）。途中で失敗したらそのリーフ分はロールバックする（半端なギャラリーを残さない）。他ギャラリーの取り込み済み分には影響させない。コンテナ行の INSERT は、配下の子の処理に先立って単独のトランザクションで確定させる。同じフォルダに複数経路で到達した場合（引数として直接渡され、かつ別の引数コンテナの配下でもある等）は、既存の `galleries` 行を再利用し、`parent_id` は最初に作られた値を変更しない。
-- **REQ-4.5** 1つのリーフギャラリーの取り込みで生成するのは：`galleries` 1件、`pages` ページ数分、`segments` segment 数分、`stories` 1件（title はフォルダ名、3層は空、`status = 'draft'`、`origin_gallery_id` を設定）、`placements` segment 数分（`ord` は対応する segment の `seq` と同値＝0始まり、`segment_id` を設定、`repeat` は REQ-7.7）。コンテナギャラリーでは `galleries` 行のみを生成する。
+- **REQ-4.5** 1つのリーフギャラリーの取り込みで生成するのは：`galleries` 1件、`pages` ページ数分、`segments` segment 数分、`stories` 1件（title はフォルダ名、3層は空、`status = 'draft'`、`origin_gallery_id` を設定）、`placements` segment 数分（`ord` は対応する segment の `seq` と同値＝0始まり、`segment_id` を設定、`repeat` は REQ-7.7、`origin_seed` は segment 先頭ページの元 seed を生の値のまま設定し、取得できない場合は NULL）。コンテナギャラリーでは `galleries` 行のみを生成する。
   - 生成順序（外部キー制約のため固定する）：(1) `galleries` を `story_id = NULL` で INSERT、(2) `stories` を `origin_gallery_id` にその gallery の id を入れて INSERT、(3) `galleries.story_id` を UPDATE で埋める、(4) `lines` を照合・新規作成、(5) `segments` を INSERT（`line_id` は (4) を参照）、(6) `pages` を INSERT し `segment_id` を埋める、`placements` を INSERT（`segment_id` は (5) を参照）。
 - **REQ-4.6** 行は REQ-4.2 の照合で再利用または新規作成する。新規行の `origin` は `'cg_import'`、寸法は segment 先頭ページの実寸とする。
 
@@ -276,7 +278,7 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 
 ### 6.5 寸法とパラメータ
 - **REQ-6.5** 画像の実寸（`pages.width/height`）は fast_meta からは取得できない（ライブラリ API は寸法を返さない）。本ツールがファイルヘッダを直接読んで取得する：PNG は IHDR、JPEG は SOF マーカー、WebP は先頭ヘッダ（VP8/VP8L/VP8X）。どちらの形式として読むかの判定は拡張子ではなく、fast_meta の検出形式（`ScanOutcome.format`）に従う。取得できない場合は NULL とする。NovelAI の `Comment` JSON 内の width/height は生成パラメータであり実寸とは限らないため、実寸として流用しない。
-- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。DB 側にも専用列を作らない（必要なら txt を見る）。
+- **REQ-6.6** パラメータ類（seed、steps、cfg、モデル名等）は、行の照合にも segment の同一判定にも使わない。例外として、segment 先頭ページの元 seed を `placements.origin_seed` に生の値のまま保持する（正規化・型変換はしない。取得できないページ・形式では NULL）。取得元は形式ごとの抽出経路に合わせる（NovelAI の `Comment` の `seed`、A1111 の `Seed`、SwarmUI の `seed`、InvokeAI の `seed`、ComfyUI の sampler seed など）。その他の専用列は作らない（必要なら txt を見る）。
 - **REQ-6.7** `parameters` キーワードレコード以外のレコードの振り分け：fast_meta の `parameters` キーワードレコードは PNG から届く（テキストチャンク、または末尾付加データの Trailing 経由）。それ以外の経路で届いたレコード（JPEG／WebP の各レコード、および PNG の eXIf 由来レコードを含む）は、中身で振り分ける。振り分けの判定はレコードの Source と keyword の組で行い、**XMP 由来（Source が `*Xmp`）のレコードは振り分け対象外**とする（XMP の `UserComment` 等、同名 keyword のレコードを誤って候補にしないため）。なお REQ-6.1 の「単独の `Description` レコード」は PNG テキストチャンク由来の keyword = `Description` のレコードを指し、XMP 由来の keyword = `description` は含まない：
   - COM セグメント由来のレコードで、本文が `parameters` 形式（REQ-6.2 の分割規則が適用できる形）であれば A1111 候補とする。
   - EXIF UserComment 由来のレコードで、中身が JSON オブジェクトであれば ComfyUI 候補（REQ-6.4 の辿り対象）とし、`parameters` 形式テキストであれば A1111 候補とする。
@@ -418,7 +420,7 @@ txt は「記録」である。目的は2つ：(a) そのギャラリーを取�
 | 6 | txt と DB 化は同時に行う | txt だけ／DB だけ、にしない |
 | 7 | txt 衝突：既存 txt が今回の出力と（見出し行を除いて）バイト一致すれば自ツール製として既定スキップ、一致しなければ他者のものとして `_metadata` へ退避。`_metadata` 側も同じ判定で、一致しなければ何も書かず他者として保護する。上書きはオプション時のみ | REQ-5.3 |
 | 8 | ページ順はファイル名の自然順のみ | リネームしない（定義は REQ-3.7） |
-| 9 | seed は参照しない | 同じモデル／ワークフローを使わないため |
+| 9 | seed は同一性判定・照合に使わないが、元 seed は `placements.origin_seed` に保持する | 元seedモード再現のため。照合・segment 判定には使わない（REQ-6.6） |
 | 10 | 差分画像の検出はしない | 混入はまず無い前提 |
 | 11 | 正規化はしない | バッチ生成由来で表記ゆれが起きにくい。観測されたら別途検討 |
 | 12 | お手本の使い方は (1) そのまま再現 (2) 差し替え の両方 | 分解はツール外、派生行方式（§1.2） |

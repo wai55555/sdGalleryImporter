@@ -1,5 +1,7 @@
 //! DB 取り込み用の計画データ（Phase 2）。
 
+use crate::seed::SeedValue;
+
 #[derive(Debug, Clone)]
 pub struct PagePlan {
     pub file_name: String,
@@ -21,6 +23,8 @@ pub struct SegmentPlan {
     pub prompt_hash: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// segment 先頭ページの元 seed（生の値）。取得できない場合は None。
+    pub origin_seed: Option<SeedValue>,
 }
 
 #[derive(Debug, Clone)]

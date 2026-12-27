@@ -13,6 +13,7 @@ use crate::import::{ImportCounts, LeafPlan, PagePlan, SegmentPlan};
 use crate::logger::Logger;
 use crate::natural;
 use crate::paths;
+use crate::seed::SeedValue;
 use crate::txt::{self, TxtOutcome, TxtStatus};
 use fast_meta::Format;
 use std::fs;
@@ -239,6 +240,7 @@ struct PageState {
     source: SourceKind,
     pos: Option<String>,
     neg: String,
+    seed: Option<SeedValue>,
     prompt_hash: Option<String>,
     segment_index: Option<usize>,
     txt_status: TxtStatus,
@@ -557,6 +559,7 @@ impl<'a> Runner<'a> {
             source: SourceKind::Unknown,
             pos: None,
             neg: String::new(),
+            seed: None,
             prompt_hash: None,
             segment_index: None,
             txt_status: TxtStatus::None,
@@ -622,6 +625,7 @@ impl<'a> Runner<'a> {
             source: SourceKind::Unknown,
             pos: None,
             neg: String::new(),
+            seed: None,
             prompt_hash: None,
             segment_index: None,
             txt_status: TxtStatus::None,
@@ -838,6 +842,7 @@ impl<'a> Runner<'a> {
 
 fn apply_analysis(page: &mut PageState, analysis: Analysis) {
     page.source = analysis.source;
+    page.seed = analysis.seed;
     if let Some(pos) = analysis.pos {
         let neg = analysis.neg.unwrap_or_default();
         page.prompt_hash = Some(hash::pair_hash(&pos, &neg));
@@ -877,6 +882,7 @@ fn build_segments(pages: &mut [PageState]) -> Vec<SegmentPlan> {
                     .expect("pos があるページにはハッシュがある"),
                 width: page.width,
                 height: page.height,
+                origin_seed: page.seed.clone(),
             });
         }
         previous = Some((pos, neg));
