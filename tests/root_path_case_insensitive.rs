@@ -280,3 +280,57 @@ fn prefers_leaf_over_smaller_id_container_when_no_exact_match() {
         .unwrap();
     assert!(container_story.is_none());
 }
+
+#[test]
+fn exact_leaf_fast_path_skips_scan_and_type_damage_surfaces_as_error() {
+    let env = TestEnv::new("root-path-fast-path-and-damage");
+    let gallery = env.work("work/g1");
+    write(&gallery, "001.png", &novelai_png());
+    let gallery_text = path_string(&gallery);
+    assert_eq!(env.run_strs(&[&gallery_text]).code, 0);
+
+    let db_path = env.exe_dir.join("story.db");
+    let (leaf_id, stored): (i64, String) = {
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .query_row("SELECT id, root_path FROM galleries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+    };
+
+    // 型破損行（story_id が整数でない）を、照合対象とは別の root_path で混入させる
+    let damaged_root = format!("{stored}\\damaged");
+    {
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO galleries (parent_id, root_path, name, story_id, import_run_id, imported_at)
+                 VALUES (NULL, ?1, 'damaged', 'not-an-integer', 1, '2026-12-27T00:00:00+09:00')",
+                params![damaged_root],
+            )
+            .unwrap();
+    }
+
+    // (a) 完全一致のリーフがある場合は全件走査せず、型破損行に触れずに返せる
+    {
+        let mut database = Database::open_normal(&db_path).unwrap();
+        database.prepare_schema().unwrap();
+        let found = database
+            .existing_gallery(&stored)
+            .unwrap()
+            .expect("exact leaf must be found");
+        assert_eq!(found.id, leaf_id);
+    }
+
+    // (b) 完全一致が無いフォールバック走査では、型破損行を黙って飛ばさずエラーにする
+    {
+        let mut database = Database::open_normal(&db_path).unwrap();
+        database.prepare_schema().unwrap();
+        let result = database.existing_gallery(&format!("{stored}\\no-such-row"));
+        assert!(result.is_err(), "type-damaged row must surface as an error");
+    }
+}

@@ -200,42 +200,89 @@ impl Database {
             return Ok(None);
         }
 
+        // 完全一致するリーフ行があれば、それ以上の一致候補は存在しないため全件走査せず返す。
+        let exact = self
+            .connection
+            .query_row(
+                "SELECT id, story_id FROM galleries WHERE root_path = ?1",
+                [root_path],
+                |row| {
+                    Ok(GalleryRow {
+                        id: row.get(0)?,
+                        story_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| format!("galleries を読めない: {error}"))?;
+        if let Some(row) = exact.as_ref() {
+            if row.story_id.is_some() {
+                return Ok(exact);
+            }
+        }
+
         // 既存行の root_path が大小文字の異なる表記で保存されていても照合する。
         // 読み取り・照合のみで、保存済みの値や書き込む値は変更しない。
-        // 複数一致時は story_id あり（リーフ）→ 完全一致 → 最小 id の順で選ぶ。
+        // 完全一致がコンテナ（story_id NULL）の場合は、mixed-case のリーフだけを
+        // 走査して優先する（全件走査しない）。完全一致が無い場合のみ全件を走査する。
+        let leaves_only = exact.is_some();
+        let matches = self.gallery_case_matches(root_path, leaves_only)?;
+        if let Some((id, story_id, _)) = matches
+            .into_iter()
+            .min_by_key(|(id, story_id, exact)| (story_id.is_none(), !*exact, *id))
+        {
+            return Ok(Some(GalleryRow { id, story_id }));
+        }
+        Ok(exact)
+    }
+
+    /// root_path を大小文字無視で比較して一致する行を返す。
+    ///
+    /// `leaves_only` が true のときは `story_id IS NOT NULL` の行だけを読む。
+    /// `id` / `story_id` の型変換エラーは行単位で握りつぶさずエラーにする。
+    /// root_path が NULL・非テキスト・非 UTF-8 の行は読めない行としてスキップする。
+    fn gallery_case_matches(
+        &self,
+        root_path: &str,
+        leaves_only: bool,
+    ) -> Result<Vec<(i64, Option<i64>, bool)>, String> {
+        let sql = if leaves_only {
+            "SELECT id, story_id, root_path FROM galleries WHERE story_id IS NOT NULL"
+        } else {
+            "SELECT id, story_id, root_path FROM galleries"
+        };
         let target = root_path.to_lowercase();
         let mut statement = self
             .connection
-            .prepare("SELECT id, story_id, root_path FROM galleries")
+            .prepare(sql)
             .map_err(|error| format!("galleries を読めない: {error}"))?;
         let rows = statement
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, rusqlite::types::Value>(2)?,
-                ))
+                let id: i64 = row.get(0)?;
+                let story_id: Option<i64> = row.get(1)?;
+                let stored = match row.get_ref(2)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        std::str::from_utf8(bytes).ok().map(str::to_string)
+                    }
+                    _ => None,
+                };
+                Ok((id, story_id, stored))
             })
             .map_err(|error| format!("galleries を読めない: {error}"))?;
 
-        let mut matches: Vec<(i64, Option<i64>, bool)> = Vec::new();
+        let mut matches = Vec::new();
         for row in rows {
-            // root_path が読めない行（NULL・非テキスト等）はスキップして走査を続ける。
-            let Ok((id, story_id, stored_value)) = row else {
-                continue;
-            };
-            let rusqlite::types::Value::Text(stored) = stored_value else {
+            let (id, story_id, stored) =
+                row.map_err(|error| format!("galleries を読めない: {error}"))?;
+            let Some(stored) = stored else {
                 continue;
             };
             if stored.to_lowercase() == target {
                 matches.push((id, story_id, stored == root_path));
             }
         }
-        matches.sort_by_key(|(id, story_id, exact)| (story_id.is_none(), !*exact, *id));
-        Ok(matches
-            .into_iter()
-            .next()
-            .map(|(id, story_id, _)| GalleryRow { id, story_id }))
+        Ok(matches)
     }
 
     pub fn insert_container(
