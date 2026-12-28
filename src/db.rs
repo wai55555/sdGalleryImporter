@@ -199,7 +199,8 @@ impl Database {
         if !self.has_import_schema {
             return Ok(None);
         }
-        self.connection
+        let exact = self
+            .connection
             .query_row(
                 "SELECT id, story_id FROM galleries WHERE root_path = ?1",
                 [root_path],
@@ -211,7 +212,35 @@ impl Database {
                 },
             )
             .optional()
-            .map_err(|error| format!("galleries を読めない: {error}"))
+            .map_err(|error| format!("galleries を読めない: {error}"))?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+
+        // 既存行の root_path が大小文字の異なる表記で保存されていても照合する。
+        // 読み取り・照合のみで、保存済みの値や書き込む値は変更しない。
+        let target = root_path.to_lowercase();
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, story_id, root_path FROM galleries ORDER BY id")
+            .map_err(|error| format!("galleries を読めない: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| format!("galleries を読めない: {error}"))?;
+        for row in rows {
+            let (id, story_id, stored) =
+                row.map_err(|error| format!("galleries を読めない: {error}"))?;
+            if stored.to_lowercase() == target {
+                return Ok(Some(GalleryRow { id, story_id }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn insert_container(
