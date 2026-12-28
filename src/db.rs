@@ -199,48 +199,43 @@ impl Database {
         if !self.has_import_schema {
             return Ok(None);
         }
-        let exact = self
-            .connection
-            .query_row(
-                "SELECT id, story_id FROM galleries WHERE root_path = ?1",
-                [root_path],
-                |row| {
-                    Ok(GalleryRow {
-                        id: row.get(0)?,
-                        story_id: row.get(1)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|error| format!("galleries を読めない: {error}"))?;
-        if exact.is_some() {
-            return Ok(exact);
-        }
 
         // 既存行の root_path が大小文字の異なる表記で保存されていても照合する。
         // 読み取り・照合のみで、保存済みの値や書き込む値は変更しない。
+        // 複数一致時は story_id あり（リーフ）→ 完全一致 → 最小 id の順で選ぶ。
         let target = root_path.to_lowercase();
         let mut statement = self
             .connection
-            .prepare("SELECT id, story_id, root_path FROM galleries ORDER BY id")
+            .prepare("SELECT id, story_id, root_path FROM galleries")
             .map_err(|error| format!("galleries を読めない: {error}"))?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, rusqlite::types::Value>(2)?,
                 ))
             })
             .map_err(|error| format!("galleries を読めない: {error}"))?;
+
+        let mut matches: Vec<(i64, Option<i64>, bool)> = Vec::new();
         for row in rows {
-            let (id, story_id, stored) =
-                row.map_err(|error| format!("galleries を読めない: {error}"))?;
+            // root_path が読めない行（NULL・非テキスト等）はスキップして走査を続ける。
+            let Ok((id, story_id, stored_value)) = row else {
+                continue;
+            };
+            let rusqlite::types::Value::Text(stored) = stored_value else {
+                continue;
+            };
             if stored.to_lowercase() == target {
-                return Ok(Some(GalleryRow { id, story_id }));
+                matches.push((id, story_id, stored == root_path));
             }
         }
-        Ok(None)
+        matches.sort_by_key(|(id, story_id, exact)| (story_id.is_none(), !*exact, *id));
+        Ok(matches
+            .into_iter()
+            .next()
+            .map(|(id, story_id, _)| GalleryRow { id, story_id }))
     }
 
     pub fn insert_container(

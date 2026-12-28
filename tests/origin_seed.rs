@@ -830,3 +830,66 @@ fn novelai_jpeg_comment_seed_is_extracted() {
         )
     );
 }
+
+#[test]
+fn seed_only_jpeg_comment_is_not_extracted_and_a1111_seed_wins() {
+    let env = TestEnv::new("origin-seed-com-negative");
+    let gallery = env.work("work/g1");
+    let seed_only = r#"{"seed":999,"steps":28}"#;
+    write(
+        &gallery,
+        "001.jpg",
+        &jpeg(&JpegSpec {
+            width: 512,
+            height: 512,
+            comment: Some(seed_only.to_string()),
+            ..JpegSpec::default()
+        }),
+    );
+    let a1111 = "com a11 pos\nNegative prompt: com a11 neg\nSteps: 20, Seed: 4321";
+    write(
+        &gallery,
+        "002.jpg",
+        &jpeg(&JpegSpec {
+            width: 512,
+            height: 512,
+            comment: Some(seed_only.to_string()),
+            user_comment: Some(a1111.to_string()),
+            ..JpegSpec::default()
+        }),
+    );
+
+    let result = env.run_strs(&[&path_string(&gallery)]);
+    assert_eq!(result.code, 0, "{}", result.log);
+    let db = env.exe_dir.join("story.db");
+    let connection = Connection::open(&db).unwrap();
+    let (source, hash, segment): (String, Option<String>, Option<i64>) = connection
+        .query_row(
+            "SELECT source, prompt_hash, segment_id FROM pages WHERE file_name = '001.jpg'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(source, "novelai", "検出はされるが pos 無しで未抽出");
+    assert!(hash.is_none());
+    assert!(segment.is_none());
+
+    let details = placement_details(&db);
+    assert_eq!(
+        details.len(),
+        1,
+        "seed のみの COM から placement は作られない"
+    );
+    assert_eq!(details[0].file_name, "002.jpg");
+    assert_eq!(
+        details[0].source, "a1111",
+        "COM ではなく A1111 parameters を採用"
+    );
+    assert_eq!(details[0].prompt_full, "com a11 pos");
+    assert_eq!(details[0].negative_full, "com a11 neg");
+    assert_eq!(
+        (details[0].value.clone(), details[0].type_name.as_str()),
+        (Value::Integer(4321), "integer"),
+        "seed は A1111 側の Seed を取る"
+    );
+}
