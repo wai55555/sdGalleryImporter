@@ -1,0 +1,1 @@
+{"prompt": "synthetic positive prompt, 1character, outdoor, daylight, detailed background", "uc": "synthetic negative prompt, low quality, blurry", "steps": 28, "scale": 5.5, "seed": 1234567890, "width": 832, "height": 1216, "sampler": "k_euler", "noise_schedule": "karras", "sm": false, "sm_dyn": false, "n_samples": 1, "cfg_rescale": 0.0, "legacy_v3_extend": false, "version": 1}

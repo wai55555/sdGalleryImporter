@@ -1,0 +1,30 @@
+{
+    "model": "stable diffusion",
+    "model_id": "synthetic-model",
+    "model_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "app_id": "synthetic-app",
+    "app_version": "v0.0.0",
+    "image": {
+        "width": 512,
+        "facetool_strength": 0.0,
+        "upscale": null,
+        "cfg_scale": 9,
+        "steps": 50,
+        "perlin": 0.0,
+        "facetool": "gfpgan",
+        "seed": 123456789,
+        "init_mask": null,
+        "prompt": [
+            {
+                "prompt": "synthetic weighted prompt",
+                "weight": 1.0
+            }
+        ],
+        "threshold": 0.0,
+        "height": 512,
+        "postprocessing": null,
+        "sampler": "k_lms",
+        "variations": [],
+        "type": "txt2img"
+    }
+}

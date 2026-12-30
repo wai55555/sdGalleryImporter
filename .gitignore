@@ -1,0 +1,17 @@
+# ビルド生成物
+/target/
+
+# 実行時にできるログ・DB・ローカル設定
+*.log
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+sdGalleryImporter.toml
+
+# ローカルでビルドした exe
+*.exe
+
+# 内部文書の置き場（公開ツリーには含めない）
+/docs/
+/doc/
